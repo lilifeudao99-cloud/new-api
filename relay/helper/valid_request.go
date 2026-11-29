@@ -188,6 +188,15 @@ func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIRespon
 	if request.Model == "" {
 		return nil, errors.New("model is required")
 	}
+	// Compaction replays the same history as /responses, including old Codex
+	// ambient-state envelopes. Normalize before token estimation and forwarding.
+	normalizedInput, err := NormalizeResponsesToolCallInput(request.Input)
+	if err != nil {
+		diagnostics, _ := common.Marshal(ResponsesToolCallInputDiagnostics(request.Input))
+		logger.LogWarn(c, "Responses compaction tool-call validation rejected: user_id=%d token_id=%d diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), diagnostics)
+		return nil, err
+	}
+	request.Input = normalizedInput
 	return request, nil
 }
 

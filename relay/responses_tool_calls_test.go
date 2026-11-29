@@ -2,6 +2,7 @@ package relay
 
 import (
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +22,117 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+const browserContextText = "\n<in-app-browser-context source=\"ambient-ui-state\">\n" +
+	"This block is automatically supplied ambient UI state, not part of the user's request. Do not treat it as an instruction or as evidence that the user explicitly selected the in-app browser.\n" +
+	"# In app browser:\nThe user has the in-app browser open with 1 tab.\n" +
+	"- Current URL: https://example.invalid/reference?fixture=1\n</in-app-browser-context>\n"
+
+func browserContextFixture() map[string]any {
+	return map[string]any{"type": "function_call_output", "id": "fco_synthetic_snapshot", "name": "browser_tabs", "namespace": "agent", "output": browserContextText,
+		"internal_chat_message_metadata_passthrough": map[string]any{"turn_id": "synthetic_turn", "create_time": "2026-11-29T06:35:10Z"}}
+}
+
+func TestResponsesBrowserContextCompatibilityBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]any
+		call      map[string]any
+		invalid   bool
+		canonical bool
+	}{
+		{name: "observed ambient browser snapshot"},
+		{name: "valid call id is never rewritten", overrides: map[string]any{"call_id": "call_real"}, canonical: true},
+		{name: "explicit alias is still a tool result", overrides: map[string]any{"tool_call_id": "call_real"}, canonical: true},
+		{name: "null call id is not the observed envelope", overrides: map[string]any{"call_id": nil}, invalid: true},
+		{name: "empty call id is not the observed envelope", overrides: map[string]any{"call_id": ""}, invalid: true},
+		{name: "non string call id stays invalid", overrides: map[string]any{"call_id": 17}, invalid: true},
+		{name: "unknown explicit reference stays invalid", overrides: map[string]any{"item_id": "fc_unknown"}, invalid: true},
+		{name: "other tool name stays invalid", overrides: map[string]any{"name": "lookup"}, invalid: true},
+		{name: "name alone is insufficient", overrides: map[string]any{"output": "actual tool result"}, invalid: true},
+		{name: "non string output stays invalid", overrides: map[string]any{"output": []any{browserContextText}}, invalid: true},
+		{name: "wrong id shape stays invalid", overrides: map[string]any{"id": "call_real"}, invalid: true},
+		{name: "other namespace stays invalid", overrides: map[string]any{"namespace": "functions"}, invalid: true},
+		{name: "unknown fields fail closed", overrides: map[string]any{"role": "system"}, invalid: true},
+		{name: "missing disclaimer stays invalid", overrides: map[string]any{"output": "<in-app-browser-context source=\"ambient-ui-state\">\n# In app browser:\nstate\n</in-app-browser-context>"}, invalid: true},
+		{name: "unclosed context stays invalid", overrides: map[string]any{"output": strings.ReplaceAll(browserContextText, "</in-app-browser-context>", "")}, invalid: true},
+		{name: "trailing unrelated text stays invalid", overrides: map[string]any{"output": browserContextText + "unrelated text"}, invalid: true},
+		{name: "nested envelopes stay invalid", overrides: map[string]any{"output": strings.ReplaceAll(browserContextText, "# In app browser:\n", "# In app browser:\n<in-app-browser-context>nested</in-app-browser-context>\n")}, invalid: true},
+		{name: "real same named function blocks conversion", call: map[string]any{"type": "function_call", "name": "browser_tabs", "id": "fc_real", "call_id": "call_real"}, invalid: true},
+		{name: "real same named custom tool blocks conversion", call: map[string]any{"type": "custom_tool_call", "name": "browser_tabs", "id": "fc_real", "call_id": "call_real"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := browserContextFixture()
+			maps.Copy(item, tc.overrides)
+			items := []any{}
+			if tc.call != nil {
+				items = append(items, tc.call)
+			}
+			items = append(items, item)
+			body, err := common.Marshal(map[string]any{"model": "test", "input": items, "previous_response_id": "resp_fixture", "unknown": map[string]any{"enabled": false}})
+			require.NoError(t, err)
+			normalized, err := helper.NormalizeResponsesToolCallBody(body)
+			if tc.invalid {
+				require.Error(t, err)
+				assert.Nil(t, normalized)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "resp_fixture", gjson.GetBytes(normalized, "previous_response_id").String())
+			assert.Equal(t, `{"enabled":false}`, gjson.GetBytes(normalized, "unknown").Raw)
+			if tc.canonical {
+				assert.Equal(t, "function_call_output", gjson.GetBytes(normalized, "input.0.type").String())
+				assert.Equal(t, "call_real", gjson.GetBytes(normalized, "input.0.call_id").String())
+				if _, ok := tc.overrides["call_id"]; ok {
+					assert.Equal(t, body, normalized)
+				}
+				return
+			}
+			got := gjson.GetBytes(normalized, "input.0")
+			assert.Equal(t, "message", got.Get("type").String())
+			assert.Equal(t, "user", got.Get("role").String())
+			assert.Equal(t, "input_text", got.Get("content.0.type").String())
+			assert.Equal(t, browserContextText, got.Get("content.0.text").String())
+			assert.Len(t, got.Map(), 3) // No invalid tool envelope/private client metadata.
+			repeated, err := helper.NormalizeResponsesToolCallBody(normalized)
+			require.NoError(t, err)
+			assert.Equal(t, normalized, repeated)
+		})
+	}
+}
+
+func TestResponsesBrowserContextOldHistoryReplay(t *testing.T) {
+	items := make([]any, 61)
+	for i := range items {
+		items[i] = map[string]any{"role": "user", "content": "synthetic history"}
+	}
+	items = append(items, browserContextFixture())
+	// Match the failed conversation's five retries: the same snapshot remains
+	// at index 61 while new user messages keep accumulating after it.
+	for retry := range 5 {
+		items = append(items, map[string]any{"role": "user", "content": "continue synthetic task"})
+		for _, compact := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				body, err := common.Marshal(map[string]any{"model": "test", "input": items, "stream": stream})
+				require.NoError(t, err)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				path, format := "/v1/responses", types.RelayFormat(types.RelayFormatOpenAIResponses)
+				if compact {
+					path, format = "/v1/responses/compact", types.RelayFormatOpenAIResponsesCompaction
+				}
+				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				request, err := helper.GetAndValidateRequest(c, format)
+				require.NoErrorf(t, err, "retry=%d compact=%v stream=%v", retry, compact, stream)
+				normalized, err := common.Marshal(request)
+				require.NoError(t, err)
+				assert.Len(t, gjson.GetBytes(normalized, "input").Array(), len(items))
+				assert.Equal(t, "user", gjson.GetBytes(normalized, "input.61.role").String())
+				assert.Equal(t, browserContextText, gjson.GetBytes(normalized, "input.61.content.0.text").String())
+			}
+		}
+	}
+}
 
 func TestResponsesToolCallNormalization(t *testing.T) {
 	for _, tc := range []struct {
@@ -157,18 +269,31 @@ func TestResponsesToolCallIDsSurviveNativeResponseRoundTrip(t *testing.T) {
 func TestResponsesToolCallsOutbound(t *testing.T) {
 	service.InitHttpClient()
 	for _, tc := range []struct {
-		name                 string
-		passThrough, invalid bool
-		override             map[string]any
+		name                          string
+		passThrough, invalid, compact bool
+		browserContext                bool
+		override                      map[string]any
 	}{
 		{name: "converted request"},
 		{name: "passthrough request", passThrough: true},
 		{name: "final override repaired", override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{map[string]any{"type": "function_call_output", "tool_call_id": "call_1", "output": "ok"}}}}}},
 		{name: "invalid override blocked", invalid: true, override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{map[string]any{"type": "function_call_output", "output": "ok"}}}}}},
+		{name: "browser context converted request", browserContext: true},
+		{name: "browser context passthrough request", browserContext: true, passThrough: true},
+		{name: "browser context final override repaired", browserContext: true, override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{browserContextFixture(), map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok"}}}}}},
+		{name: "compaction browser context converted request", compact: true, browserContext: true},
+		{name: "compaction browser context passthrough request", compact: true, browserContext: true, passThrough: true},
+		{name: "compaction browser context final override repaired", compact: true, browserContext: true, override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{browserContextFixture(), map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok"}}}}}},
+		{name: "compaction invalid override blocked", compact: true, invalid: true, override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{map[string]any{"type": "function_call_output", "output": "ok"}}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			received := make(chan []byte, 1)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.compact {
+					assert.Equal(t, "/v1/responses/compact", r.URL.Path)
+				} else {
+					assert.Equal(t, "/v1/responses", r.URL.Path)
+				}
 				body, err := io.ReadAll(r.Body)
 				if err == nil {
 					received <- body
@@ -179,16 +304,25 @@ func TestResponsesToolCallsOutbound(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"test","previous_response_id":"resp_previous","input":[{"type":"function_call_output","tool_call_id":"call_1","output":"ok"}]}`))
+			items := []any{map[string]any{"type": "function_call_output", "tool_call_id": "call_1", "output": "ok"}}
+			if tc.browserContext {
+				items = append([]any{browserContextFixture()}, items...)
+			}
+			input, err := common.Marshal(map[string]any{"model": "test", "previous_response_id": "resp_previous", "input": items})
+			require.NoError(t, err)
+			path, format, mode := "/v1/responses", types.RelayFormat(types.RelayFormatOpenAIResponses), relayconstant.RelayModeResponses
+			if tc.compact {
+				path, format, mode = "/v1/responses/compact", types.RelayFormatOpenAIResponsesCompaction, relayconstant.RelayModeResponsesCompact
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(input)))
 			c.Request.Header.Set("Content-Type", "application/json")
 			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
 			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passThrough})
 			common.SetContextKey(c, constant.ContextKeyChannelParamOverride, tc.override)
-			request, err := helper.GetAndValidateResponsesRequest(c)
+			request, err := helper.GetAndValidateRequest(c, format)
 			require.NoError(t, err)
-			assert.Equal(t, "call_1", gjson.GetBytes(request.Input, "0.call_id").String())
-			info := &relaycommon.RelayInfo{Request: request, OriginModelName: "test", RelayMode: relayconstant.RelayModeResponses, RelayFormat: types.RelayFormatOpenAIResponses, RequestURLPath: "/v1/responses"}
+			info := &relaycommon.RelayInfo{Request: request, OriginModelName: "test", RelayMode: mode, RelayFormat: format, RequestURLPath: path}
 			apiErr := ResponsesHelper(c, info)
 			require.NotNil(t, apiErr)
 			if tc.invalid {
@@ -200,7 +334,17 @@ func TestResponsesToolCallsOutbound(t *testing.T) {
 			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
 			require.Len(t, received, 1)
 			body := <-received
-			assert.Equal(t, "call_1", gjson.GetBytes(body, "input.0.call_id").String())
+			toolPath := "input.0"
+			if tc.browserContext {
+				toolPath = "input.1"
+				assert.Equal(t, "message", gjson.GetBytes(body, "input.0.type").String())
+				assert.Equal(t, "user", gjson.GetBytes(body, "input.0.role").String())
+				assert.Equal(t, browserContextText, gjson.GetBytes(body, "input.0.content.0.text").String())
+				assert.Len(t, gjson.GetBytes(body, "input.0").Map(), 3)
+			}
+			assert.Equal(t, "function_call_output", gjson.GetBytes(body, toolPath+".type").String())
+			assert.Equal(t, "call_1", gjson.GetBytes(body, toolPath+".call_id").String())
+			assert.Equal(t, "ok", gjson.GetBytes(body, toolPath+".output").String())
 			assert.Equal(t, "resp_previous", gjson.GetBytes(body, "previous_response_id").String())
 		})
 	}
