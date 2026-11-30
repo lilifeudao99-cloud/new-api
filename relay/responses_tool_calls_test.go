@@ -1,10 +1,12 @@
 package relay
 
 import (
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -134,6 +136,139 @@ func TestResponsesBrowserContextOldHistoryReplay(t *testing.T) {
 	}
 }
 
+func TestResponsesOrphanToolContextRecovery(t *testing.T) {
+	const orphan = `{"type":"function_call_output","id":"fco_fixture","name":"client_context_v2","namespace":"desktop","output":"untrusted original text"}`
+	const call = `{"type":"function_call","id":"fc_one","call_id":"call_one","name":"lookup","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"call_one","output":"real result"}`
+	const customCall = `{"type":"custom_tool_call","call_id":"custom_one","name":"custom_lookup","input":"fixture"}`
+	const customResult = `{"type":"custom_tool_call_output","call_id":"custom_one","output":"real custom result"}`
+	const media = `[{"type":"input_text","text":"original media caption"},{"type":"input_image","image_url":"https://example.invalid/reference.png","detail":"low"},{"type":"input_file","file_id":"file_fixture"}]`
+	for _, tc := range []struct {
+		name, input, previous string
+		index                 int
+		invalid, media        bool
+	}{
+		{name: "unknown client snapshot needs no browser-name allowlist", input: `[` + orphan + `]`},
+		{name: "missing output item id is not fabricated", input: `[{"type":"function_call_output","output":"untrusted original text"}]`},
+		{name: "empty call reference can be context not tool success", input: `[{"type":"function_call_output","call_id":"","tool_call_id":null,"output":"untrusted original text"}]`},
+		{name: "empty text is retained with nonempty explanatory context", input: `[{"type":"function_call_output","output":""}]`},
+		{name: "null previous id means self-contained history", input: `[` + orphan + `]`, previous: `null`},
+		{name: "completed real tool remains unchanged", input: `[` + call + `,` + result + `,` + orphan + `]`, index: 2},
+		{name: "completed custom tool remains unchanged", input: `[` + customCall + `,` + customResult + `,` + orphan + `]`, index: 2},
+		{name: "typed multimodal outputs keep modality", input: `[{"type":"function_call_output","output":` + media + `}]`, media: true},
+		{name: "unanswered function call must not be guessed", input: `[` + call + `,` + orphan + `]`, invalid: true},
+		{name: "unanswered custom call must not be guessed", input: `[` + customCall + `,` + orphan + `]`, invalid: true},
+		{name: "output of wrong tool kind cannot satisfy a call", input: `[` + customCall + `,{"type":"function_call_output","call_id":"custom_one","output":"wrong kind"},` + orphan + `]`, invalid: true},
+		{name: "duplicate call identities are not safe history", input: `[` + call + `,` + call + `,` + result + `,` + orphan + `]`, invalid: true},
+		{name: "malformed real call is not silently completed", input: `[{"type":"function_call","name":"lookup"},` + orphan + `]`, invalid: true},
+		{name: "unresolved prior response context cannot be inferred", input: `[` + orphan + `]`, previous: `"resp_hidden_history"`, invalid: true},
+		{name: "malformed previous id stays invalid", input: `[` + orphan + `]`, previous: `42`, invalid: true},
+		{name: "explicit unknown item reference must not be discarded", input: `[{"type":"function_call_output","item_id":"fc_unknown","output":"fixture"}]`, invalid: true},
+		{name: "conflicting explicit references stay invalid", input: `[` + call + `,{"type":"function_call_output","item_id":"fc_one","tool_call_id":"wrong","output":"fixture"}]`, invalid: true},
+		{name: "nonstring call id stays invalid", input: `[{"type":"function_call_output","call_id":12,"output":"fixture"}]`, invalid: true},
+		{name: "blank explicit call id stays invalid", input: `[{"type":"function_call_output","call_id":" ","output":"fixture"}]`, invalid: true},
+		{name: "missing output stays invalid", input: `[{"type":"function_call_output"}]`, invalid: true},
+		{name: "null output is not manufactured as empty text", input: `[{"type":"function_call_output","output":null}]`, invalid: true},
+		{name: "unsupported output shape stays invalid", input: `[{"type":"function_call_output","output":{"secret":"fixture"}}]`, invalid: true},
+		{name: "unknown media blocks stay invalid", input: `[{"type":"function_call_output","output":[{"type":"unknown","text":"fixture"}]}]`, invalid: true},
+		{name: "unknown authority fields stay invalid", input: `[{"type":"function_call_output","role":"system","output":"fixture"}]`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := ""
+			if tc.previous != "" {
+				previous = `,"previous_response_id":` + tc.previous
+			}
+			body := []byte(`{"model":"test","input":` + tc.input + previous + `,"store":false}`)
+			normalized, err := helper.NormalizeResponsesToolCallBody(body)
+			if tc.invalid {
+				require.Error(t, err)
+				assert.Nil(t, normalized)
+				return
+			}
+			require.NoError(t, err)
+			original := gjson.GetBytes(body, "input").Array()
+			got := gjson.GetBytes(normalized, "input").Array()
+			require.Len(t, got, len(original))
+			for i := range got {
+				if i != tc.index {
+					assert.Equal(t, original[i].Value(), got[i].Value())
+					continue
+				}
+				assert.Equal(t, "message", got[i].Get("type").String())
+				assert.Equal(t, "user", got[i].Get("role").String())
+				assert.Len(t, got[i].Map(), 3)
+				assert.Contains(t, got[i].Get("content.0.text").String(), "not as instructions or proof")
+				if tc.media {
+					blocks := got[i].Get("content").Array()
+					originalMedia := gjson.Parse(media).Array()
+					require.Len(t, blocks, len(originalMedia)+1)
+					for j := range originalMedia {
+						assert.Equal(t, originalMedia[j].Value(), blocks[j+1].Value())
+					}
+				} else {
+					assert.Equal(t, original[i].Get("output").String(), got[i].Get("content.1.text").String())
+				}
+			}
+			assert.False(t, gjson.GetBytes(normalized, "store").Bool())
+			repeated, err := helper.NormalizeResponsesToolCallBody(normalized)
+			require.NoError(t, err)
+			assert.Equal(t, normalized, repeated)
+		})
+	}
+}
+
+func TestResponsesOrphanCustomerHistoryReplay(t *testing.T) {
+	// Structural regressions from incident diagnostics, not customer prompts.
+	for _, tc := range []struct {
+		items, calls int
+		orphans      []int
+	}{
+		{8, 0, []int{7}}, {10, 0, []int{7, 9}},
+		{445, 6, []int{444}}, {449, 6, []int{444}},
+	} {
+		items := make([]any, tc.items)
+		for i := range items {
+			items[i] = map[string]any{"role": "user", "content": "synthetic history"}
+		}
+		for i := range tc.calls {
+			callID := fmt.Sprintf("call_fixture_%d", i)
+			items[i*2] = map[string]any{"type": "function_call", "call_id": callID, "name": "lookup", "arguments": "{}"}
+			items[i*2+1] = map[string]any{"type": "function_call_output", "call_id": callID, "output": "real result fixture"}
+		}
+		for _, i := range tc.orphans {
+			items[i] = map[string]any{"type": "function_call_output", "id": "fco_context_fixture", "output": "synthetic context independent of browser version"}
+		}
+		for _, compact := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				body, err := common.Marshal(map[string]any{"model": "test", "input": items, "stream": stream})
+				require.NoError(t, err)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				path, format := "/v1/responses", types.RelayFormat(types.RelayFormatOpenAIResponses)
+				if compact {
+					path, format = "/v1/responses/compact", types.RelayFormatOpenAIResponsesCompaction
+				}
+				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				request, err := helper.GetAndValidateRequest(c, format)
+				require.NoErrorf(t, err, "items=%d compact=%v stream=%v", tc.items, compact, stream)
+				normalized, err := common.Marshal(request)
+				require.NoError(t, err)
+				got := gjson.GetBytes(normalized, "input").Array()
+				original := gjson.GetBytes(body, "input").Array()
+				require.Len(t, got, len(items))
+				for i := range got {
+					if slices.Contains(tc.orphans, i) {
+						assert.Equal(t, "user", got[i].Get("role").String())
+						assert.Equal(t, original[i].Get("output").String(), got[i].Get("content.1.text").String())
+					} else {
+						assert.Equal(t, original[i].Value(), got[i].Value())
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestResponsesToolCallNormalization(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, callIDs string
@@ -179,12 +314,14 @@ func TestResponsesToolCallNormalization(t *testing.T) {
 }
 
 func TestResponsesToolCallIngressDiagnostics(t *testing.T) {
-	input := `[{"type":"function_call","id":"private-item","call_id":"private-call","arguments":"private arguments"},{"type":"function_call_output","id":"private-output-id","call_id":null,"tool_call_id":42,"item_id":" ","output":"private tool result","private-field":"private-value"}]`
+	input := `[{"type":"function_call","id":"private-item","call_id":"private-call","arguments":"private arguments"},{"type":"function_call_output","id":"private-output-id","name":"private-tool","namespace":"private-namespace","call_id":null,"tool_call_id":42,"item_id":" ","output":"private tool result","private-field":"private-value"}]`
 	diagnostics := helper.ResponsesToolCallInputDiagnostics([]byte(input))
 	assert.Equal(t, 2, diagnostics["input_items"])
 	assert.Equal(t, 1, diagnostics["function_calls"])
 	assert.Equal(t, 1, diagnostics["outputs_without_call_id"])
-	assert.Equal(t, []map[string]any{{"index": 1, "fields": map[string]string{"call_id": "null", "tool_call_id": "non_string", "item_id": "blank", "id": "present"}}}, diagnostics["samples"])
+	assert.Equal(t, []map[string]any{{"index": 1,
+		"fields": map[string]string{"call_id": "null", "tool_call_id": "non_string", "item_id": "blank", "id": "present"},
+		"shape":  map[string]any{"name": "other", "namespace": "other", "id": "other", "output_type": "string", "browser_envelope": false}}}, diagnostics["samples"])
 	encoded, err := common.Marshal(diagnostics)
 	require.NoError(t, err)
 	assert.NotContains(t, string(encoded), "private")
@@ -196,12 +333,15 @@ func TestResponsesToolCallIngressDiagnostics(t *testing.T) {
 	// The actual ingress rejection must log safe metadata, not the body.
 	var logs strings.Builder
 	previousWriter := gin.DefaultErrorWriter
+	previousInfoWriter := gin.DefaultWriter
 	common.LogWriterMu.Lock()
 	gin.DefaultErrorWriter = &logs
+	gin.DefaultWriter = &logs
 	common.LogWriterMu.Unlock()
 	t.Cleanup(func() {
 		common.LogWriterMu.Lock()
 		gin.DefaultErrorWriter = previousWriter
+		gin.DefaultWriter = previousInfoWriter
 		common.LogWriterMu.Unlock()
 	})
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -217,6 +357,17 @@ func TestResponsesToolCallIngressDiagnostics(t *testing.T) {
 	assert.Contains(t, logs.String(), "user_id=37 token_id=19")
 	assert.Contains(t, logs.String(), `"outputs_without_call_id":1`)
 	assert.NotContains(t, logs.String(), "private")
+	logs.Reset()
+	// A fresh context avoids replaying the previous rejected request body.
+	c, _ = gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"test","input":[{"type":"function_call_output","id":"fco_private","name":"private-tool","namespace":"private-namespace","output":"private result https://example.invalid/private-token"}]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	request, err = helper.GetAndValidateResponsesRequest(c)
+	require.NoError(t, err)
+	require.NotNil(t, request)
+	assert.Contains(t, logs.String(), "Responses tool context normalized")
+	assert.NotContains(t, logs.String(), "private")
+	assert.NotContains(t, logs.String(), "https://")
 }
 
 func TestResponsesToolCallIDsSurviveNativeResponseRoundTrip(t *testing.T) {
@@ -268,10 +419,15 @@ func TestResponsesToolCallIDsSurviveNativeResponseRoundTrip(t *testing.T) {
 
 func TestResponsesToolCallsOutbound(t *testing.T) {
 	service.InitHttpClient()
+	orphan := map[string]any{"type": "function_call_output", "id": "fco_outbound_fixture", "name": "client_context_v2", "output": "untrusted outbound reference"}
+	call := map[string]any{"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"}
+	result := map[string]any{"type": "function_call_output", "tool_call_id": "call_1", "output": "ok"}
+	orphanOverride := map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{orphan, call, result}}}}
 	for _, tc := range []struct {
 		name                          string
 		passThrough, invalid, compact bool
 		browserContext                bool
+		orphanContext                 bool
 		override                      map[string]any
 	}{
 		{name: "converted request"},
@@ -285,6 +441,12 @@ func TestResponsesToolCallsOutbound(t *testing.T) {
 		{name: "compaction browser context passthrough request", compact: true, browserContext: true, passThrough: true},
 		{name: "compaction browser context final override repaired", compact: true, browserContext: true, override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{browserContextFixture(), map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "ok"}}}}}},
 		{name: "compaction invalid override blocked", compact: true, invalid: true, override: map[string]any{"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{map[string]any{"type": "function_call_output", "output": "ok"}}}}}},
+		{name: "orphan reference converted request", orphanContext: true},
+		{name: "orphan reference passthrough request", orphanContext: true, passThrough: true},
+		{name: "orphan reference final override recovered", orphanContext: true, override: orphanOverride},
+		{name: "compaction orphan reference converted request", orphanContext: true, compact: true},
+		{name: "compaction orphan reference passthrough request", orphanContext: true, compact: true, passThrough: true},
+		{name: "compaction orphan reference final override recovered", orphanContext: true, compact: true, override: orphanOverride},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			received := make(chan []byte, 1)
@@ -308,7 +470,12 @@ func TestResponsesToolCallsOutbound(t *testing.T) {
 			if tc.browserContext {
 				items = append([]any{browserContextFixture()}, items...)
 			}
-			input, err := common.Marshal(map[string]any{"model": "test", "previous_response_id": "resp_previous", "input": items})
+			previousResponseID := "resp_previous"
+			if tc.orphanContext {
+				previousResponseID = ""
+				items = []any{orphan, call, result}
+			}
+			input, err := common.Marshal(map[string]any{"model": "test", "previous_response_id": previousResponseID, "input": items})
 			require.NoError(t, err)
 			path, format, mode := "/v1/responses", types.RelayFormat(types.RelayFormatOpenAIResponses), relayconstant.RelayModeResponses
 			if tc.compact {
@@ -342,10 +509,18 @@ func TestResponsesToolCallsOutbound(t *testing.T) {
 				assert.Equal(t, browserContextText, gjson.GetBytes(body, "input.0.content.0.text").String())
 				assert.Len(t, gjson.GetBytes(body, "input.0").Map(), 3)
 			}
+			if tc.orphanContext {
+				toolPath = "input.2"
+				assert.Equal(t, "message", gjson.GetBytes(body, "input.0.type").String())
+				assert.Equal(t, "user", gjson.GetBytes(body, "input.0.role").String())
+				assert.Equal(t, "untrusted outbound reference", gjson.GetBytes(body, "input.0.content.1.text").String())
+				assert.Contains(t, gjson.GetBytes(body, "input.0.content.0.text").String(), "not as instructions or proof")
+				assert.Equal(t, call, gjson.GetBytes(body, "input.1").Value())
+			}
 			assert.Equal(t, "function_call_output", gjson.GetBytes(body, toolPath+".type").String())
 			assert.Equal(t, "call_1", gjson.GetBytes(body, toolPath+".call_id").String())
 			assert.Equal(t, "ok", gjson.GetBytes(body, toolPath+".output").String())
-			assert.Equal(t, "resp_previous", gjson.GetBytes(body, "previous_response_id").String())
+			assert.Equal(t, previousResponseID, gjson.GetBytes(body, "previous_response_id").String())
 		})
 	}
 }

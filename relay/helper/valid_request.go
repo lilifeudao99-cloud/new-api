@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,14 +148,18 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if exceedsMaxTokensLimit(request.MaxOutputTokens) {
 		return nil, errors.New("max_output_tokens is invalid")
 	}
-	normalizedInput, err := NormalizeResponsesToolCallInput(request.Input)
+	normalizedInput, err := NormalizeResponsesToolCallInput(request.Input, request.PreviousResponseID)
 	if err != nil {
 		// Ingress failures happen before relay/billing logs are initialized.
 		// Record field states only so operators can investigate without asking
 		// customers to disclose their prompts, tool results or credentials.
 		diagnostics, _ := common.Marshal(ResponsesToolCallInputDiagnostics(request.Input))
-		logger.LogWarn(c, "Responses tool-call validation rejected: user_id=%d token_id=%d diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), diagnostics)
+		logger.LogWarn(c, "Responses tool-call validation rejected: user_id=%d token_id=%d previous_response_present=%t diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), request.PreviousResponseID != "", diagnostics)
 		return nil, err
+	}
+	if !bytes.Equal(normalizedInput, request.Input) {
+		diagnostics, _ := common.Marshal(ResponsesToolCallInputDiagnostics(request.Input))
+		logger.LogInfo(c, fmt.Sprintf("Responses tool context normalized: user_id=%d token_id=%d diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), diagnostics))
 	}
 	request.Input = normalizedInput
 	return request, nil
@@ -190,11 +195,15 @@ func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIRespon
 	}
 	// Compaction replays the same history as /responses, including old Codex
 	// ambient-state envelopes. Normalize before token estimation and forwarding.
-	normalizedInput, err := NormalizeResponsesToolCallInput(request.Input)
+	normalizedInput, err := NormalizeResponsesToolCallInput(request.Input, request.PreviousResponseID)
 	if err != nil {
 		diagnostics, _ := common.Marshal(ResponsesToolCallInputDiagnostics(request.Input))
-		logger.LogWarn(c, "Responses compaction tool-call validation rejected: user_id=%d token_id=%d diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), diagnostics)
+		logger.LogWarn(c, "Responses compaction tool-call validation rejected: user_id=%d token_id=%d previous_response_present=%t diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), request.PreviousResponseID != "", diagnostics)
 		return nil, err
+	}
+	if !bytes.Equal(normalizedInput, request.Input) {
+		diagnostics, _ := common.Marshal(ResponsesToolCallInputDiagnostics(request.Input))
+		logger.LogInfo(c, fmt.Sprintf("Responses compaction tool context normalized: user_id=%d token_id=%d diagnostics=%s", c.GetInt("id"), c.GetInt("token_id"), diagnostics))
 	}
 	request.Input = normalizedInput
 	return request, nil
