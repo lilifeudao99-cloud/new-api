@@ -101,6 +101,22 @@ export function replaceModelInPath(path: string, modelName: string): string {
   return path.replaceAll('{model}', modelName)
 }
 
+export function getSampleEndpointTypes(
+  model: Pick<PricingModel, 'model_name' | 'supported_endpoint_types'>
+): string[] {
+  const types = model.supported_endpoint_types || []
+  // Channel-wide protocol inference can add Chat to non-chat models. Only
+  // show specialized samples when that protocol is explicitly available.
+  for (const type of ['openai-video', 'embeddings', 'suno-music']) {
+    if (types.includes(type)) return [type]
+  }
+  if (/nano-?banana|gpt-image|midjourney/i.test(model.model_name)) {
+    if (types.includes('image-generation')) return ['image-generation']
+    if (types.includes('gemini')) return ['gemini']
+  }
+  return types
+}
+
 /**
  * Check if model is token-based pricing
  */

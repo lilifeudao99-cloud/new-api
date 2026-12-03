@@ -13,11 +13,31 @@ export function buildVideoSample(
   ctx: VideoSampleContext
 ): string {
   const url = `${ctx.baseUrl}${ctx.endpointPath}`
-  const payload = {
+  const payload: Record<string, string | number> = {
     model: ctx.modelName,
     prompt: 'A paper crane unfolds and flies over a quiet lake at sunset.',
     seconds: 5,
-    size: '720p',
+  }
+  const fixedDuration = ctx.modelName.match(/-(\d+)s$/i)
+  if (fixedDuration) payload.seconds = Number(fixedDuration[1])
+  if (/^veo-/i.test(ctx.modelName)) {
+    payload.seconds = 8
+    payload.size = '720p'
+    if (/-i2v/i.test(ctx.modelName)) {
+      payload.input_reference = '<PUBLIC_IMAGE_URL>'
+    }
+  } else if (/^minimax-h3/i.test(ctx.modelName)) {
+    payload.size = '768P'
+  } else if (/^grok-imagine-video/i.test(ctx.modelName)) {
+    payload.resolution =
+      ctx.modelName.match(/-(480p|720p|1080p)$/i)?.[1] || '1080p'
+  } else if (/^sora-/i.test(ctx.modelName)) {
+    payload.seconds = 4
+    payload.size = '1280x720'
+  } else if (/^wan/i.test(ctx.modelName)) {
+    payload.resolution = '720P'
+  } else if (/^(seedance-|sd-)/i.test(ctx.modelName)) {
+    payload.resolution = '720p'
   }
   const body = JSON.stringify(payload, null, 2)
 
@@ -31,9 +51,9 @@ export function buildVideoSample(
       "task_id=$(printf '%s' \"$response\" | jq -r '.id')",
       'for attempt in $(seq 1 120); do',
       `  task=$(curl -fsS "${url}/$task_id" -H "Authorization: Bearer $${ctx.apiKeyEnv}")`,
-      "  status=$(printf '%s' \"$task\" | jq -r '.status')",
-      '  printf \'%s\\n\' "$status"',
-      '  case "$status" in',
+      "  task_status=$(printf '%s' \"$task\" | jq -r '.status')",
+      '  printf \'%s\\n\' "$task_status"',
+      '  case "$task_status" in',
       '    completed) printf \'%s\\n\' "$task" | jq .; break ;;',
       '    failed|cancelled) printf \'%s\\n\' "$task" | jq . >&2; exit 1 ;;',
       '  esac',
